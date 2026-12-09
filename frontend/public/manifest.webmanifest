@@ -1,0 +1,26 @@
+{
+  "name": "J.A.R.V.I.S. Mobile Companion",
+  "short_name": "JARVIS",
+  "description": "Cinematic personal AI operating system, voice companion, memory, and secure Windows PC control.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#020617",
+  "theme_color": "#06b6d4",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/jarvis-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/jarvis-icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

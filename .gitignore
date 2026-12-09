@@ -1,0 +1,81 @@
+# ==============================================================================
+# J.A.R.V.I.S. — Git Ignore Policy
+# Never commit secrets, personal databases, memory/chats, logs, certs, or venvs
+# ==============================================================================
+
+# --- Environment & Secrets (keep .env.example ONLY) ---
+.env
+.env.*
+!.env.example
+*secret*.json
+*credentials*.json
+client_secret*.json
+service-account*.json
+
+# --- Private Certificates & Signing Keys ---
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+
+# --- Databases, Personal Memory, Conversation History & Screenshots ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+data/
+backend/data/
+data/screenshots/
+
+# --- Logs, Temporary Files & Caches ---
+logs/
+backend/logs/
+*.log
+*.log.*
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Python Virtual Environments & Bytecode ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+.venv*/
+venv/
+env/
+
+# --- Local Voice / STT / AI Model Binaries ---
+models/
+.whisper/
+
+# --- Node.js / Vite / Frontend Build Artifacts ---
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+coverage/
+
+# --- OS & IDE Files ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.suo
+*.user
