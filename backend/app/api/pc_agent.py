@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import JarvisError
 from app.db.session import get_db
 from app.mobile.security import normalize_client_host, verify_secure_transport
 from app.pc_agent import automation, telemetry
@@ -26,6 +27,12 @@ def require_loopback(
     request: Request,
     pc_service: PCAgentService = Depends(get_pc_service),
 ) -> str:
+    if pc_service.settings.is_cloud_mode:
+        raise JarvisError(
+            "Windows PC session endpoint is disabled in cloud deployment mode.",
+            status_code=503,
+            error_code="PC_AGENT_LOCAL_ONLY",
+        )
     client_host = request.client.host if request.client else None
     return pc_service.security.verify_loopback(client_host)
 
@@ -66,6 +73,12 @@ def require_pc_monitor(
     db: Session = Depends(get_db),
     pc_service: PCAgentService = Depends(get_pc_service),
 ) -> PCAgentService:
+    if pc_service.settings.is_cloud_mode:
+        raise JarvisError(
+            "Windows PC Agent endpoints are disabled in cloud deployment mode.",
+            status_code=503,
+            error_code="PC_AGENT_LOCAL_ONLY",
+        )
     return _authenticate_pc_request(
         request,
         db,
@@ -83,6 +96,12 @@ def require_pc_auth(
     db: Session = Depends(get_db),
     pc_service: PCAgentService = Depends(get_pc_service),
 ) -> PCAgentService:
+    if pc_service.settings.is_cloud_mode:
+        raise JarvisError(
+            "Windows PC control endpoints are disabled in cloud deployment mode.",
+            status_code=503,
+            error_code="PC_AGENT_LOCAL_ONLY",
+        )
     return _authenticate_pc_request(
         request,
         db,

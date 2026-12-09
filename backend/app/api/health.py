@@ -30,6 +30,7 @@ class HealthResponse(BaseModel):
     app_name: str
     version: str
     environment: str
+    deployment_mode: str
     uptime_seconds: float
     timestamp: str
     database: DatabaseHealth
@@ -43,6 +44,7 @@ def get_health(request: Request, db: Session = Depends(get_db)) -> HealthRespons
     started_at: float = request.app.state.started_at
     uptime_seconds = round(time.monotonic() - started_at, 2)
     ws_manager = request.app.state.ws_manager
+    deployment_mode = "cloud" if settings.is_cloud_mode else "local"
 
     try:
         db_health = check_database_health(db)
@@ -51,6 +53,7 @@ def get_health(request: Request, db: Session = Depends(get_db)) -> HealthRespons
             app_name=settings.app_name,
             version=settings.app_version,
             environment=settings.app_env,
+            deployment_mode=deployment_mode,
             uptime_seconds=uptime_seconds,
             timestamp=datetime.now(timezone.utc).isoformat(),
             database=DatabaseHealth(**db_health),
@@ -65,6 +68,7 @@ def get_health(request: Request, db: Session = Depends(get_db)) -> HealthRespons
                 "app_name": settings.app_name,
                 "version": settings.app_version,
                 "environment": settings.app_env,
+                "deployment_mode": deployment_mode,
                 "uptime_seconds": uptime_seconds,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "database": {"status": "disconnected", "error": exc.message},

@@ -9,6 +9,11 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.models import MemoryVector
+
 VECTOR_DIMS = 256
 ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
 TOKEN_RE = re.compile(r"[a-zA-Z0-9\u0600-\u06FF_]+")
@@ -94,7 +99,7 @@ class LocalSQLiteVectorStore:
             )
             conn.commit()
 
-    def upsert(self, memory_id: int, category: str, text: str) -> None:
+    def upsert(self, memory_id: int, category: str, text: str, *, db: Optional[Session] = None) -> None:
         """Compute and persist vector embedding for a memory item."""
         vec = compute_embedding(text)
         now = datetime.now(timezone.utc).isoformat()
@@ -112,7 +117,7 @@ class LocalSQLiteVectorStore:
             )
             conn.commit()
 
-    def delete(self, memory_id: int) -> None:
+    def delete(self, memory_id: int, *, db: Optional[Session] = None) -> None:
         """Remove a memory vector by memory ID."""
         with self._connect() as conn:
             conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
@@ -158,3 +163,95 @@ class LocalSQLiteVectorStore:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) FROM memory_vectors").fetchone()
             return int(row[0]) if row else 0
+
+
+class DatabaseVectorStore:
+    """Primary-database vector store (Neon PostgreSQL / SQLAlchemy) avoiding ephemeral disk."""
+
+    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+        self._session_factory = session_factory
+
+    def _upsert_in_session(self, db: Session, memory_id: int, category: str, encoded: str) -> None:
+        now = datetime.now(timezone.utc)
+        row = db.get(MemoryVector, memory_id)
+        if row is None:
+            row = MemoryVector(
+                memory_id=memory_id,
+                category=category,
+                vector_json=encoded,
+                updated_at=now,
+            )
+            db.add(row)
+        else:
+            row.category = category
+            row.vector_json = encoded
+            row.updated_at = now
+        db.flush()
+
+    def upsert(self, memory_id: int, category: str, text: str, *, db: Optional[Session] = None) -> None:
+        """Compute and persist vector embedding in the primary database (transactional when db is supplied)."""
+        vec = compute_embedding(text)
+        encoded = json.dumps(vec)
+        if db is not None:
+            self._upsert_in_session(db, memory_id, category, encoded)
+            return
+
+        with self._session_factory() as own_db:
+            try:
+                self._upsert_in_session(own_db, memory_id, category, encoded)
+                own_db.commit()
+            except Exception:
+                own_db.rollback()
+                raise
+
+    def delete(self, memory_id: int, *, db: Optional[Session] = None) -> None:
+        """Remove a memory vector by memory ID (transactional when db is supplied)."""
+        stmt = delete(MemoryVector).where(MemoryVector.memory_id == memory_id)
+        if db is not None:
+            db.execute(stmt)
+            db.flush()
+            return
+
+        with self._session_factory() as own_db:
+            try:
+                own_db.execute(stmt)
+                own_db.commit()
+            except Exception:
+                own_db.rollback()
+                raise
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 10,
+        category: Optional[str] = None,
+    ) -> list[tuple[int, float]]:
+        """Return [(memory_id, cosine_similarity)] ranked descending."""
+        query_vec = compute_embedding(query)
+        if not any(query_vec):
+            return []
+
+        with self._session_factory() as db:
+            stmt = select(MemoryVector.memory_id, MemoryVector.vector_json)
+            if category:
+                stmt = stmt.where(MemoryVector.category == category)
+            rows = db.execute(stmt).all()
+
+        scored: list[tuple[int, float]] = []
+        for mem_id, raw_vec in rows:
+            try:
+                vec = json.loads(raw_vec)
+            except json.JSONDecodeError:
+                continue
+            sim = cosine_similarity(query_vec, vec)
+            if sim > 0.0:
+                scored.append((int(mem_id), round(sim, 4)))
+
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return scored[:top_k]
+
+    def count(self) -> int:
+        """Return total indexed vector count."""
+        with self._session_factory() as db:
+            val = db.scalar(select(func.count()).select_from(MemoryVector))
+            return int(val or 0)

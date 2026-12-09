@@ -14,12 +14,13 @@ from app.core.config import get_settings  # noqa: E402
 
 def main() -> None:
     settings = get_settings()
+    debug_enabled = settings.resolved_debug
     uvicorn.run(
         "app.main:app",
-        host=settings.backend_host,
-        port=settings.backend_port,
-        reload=settings.debug,
-        reload_dirs=[str(BACKEND_DIR / "app")] if settings.debug else None,
+        host=settings.resolved_host,
+        port=settings.resolved_port,
+        reload=debug_enabled,
+        reload_dirs=[str(BACKEND_DIR / "app")] if debug_enabled else None,
         app_dir=str(BACKEND_DIR),
     )
 

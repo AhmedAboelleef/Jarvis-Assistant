@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, ApiClientError } from '../services/apiClient';
+import { resolveWsUrl } from '../services/wsClient';
 
 describe('apiClient', () => {
   afterEach(() => {
@@ -84,5 +85,37 @@ describe('apiClient', () => {
 
     expect(deltas.join('')).toBe('Hello world.');
     expect(finishedModel).toBe('llama-3.3-70b-versatile');
+  });
+
+  it('derives wss:// WebSocket URL from VITE_API_BASE_URL for Cloudflare Pages deployments', () => {
+    expect(
+      resolveWsUrl({
+        storedBase: '',
+        configuredWsUrl: '',
+        configuredApiBaseUrl: 'https://jarvis-backend.onrender.com/',
+        pageProtocol: 'https:',
+        pageHost: 'jarvis-app.pages.dev',
+      })
+    ).toBe('wss://jarvis-backend.onrender.com/ws');
+
+    expect(
+      resolveWsUrl({
+        storedBase: '',
+        configuredWsUrl: 'ws://jarvis-backend.onrender.com/ws',
+        configuredApiBaseUrl: '',
+        pageProtocol: 'https:',
+        pageHost: 'jarvis-app.pages.dev',
+      })
+    ).toBe('wss://jarvis-backend.onrender.com/ws');
+
+    expect(
+      resolveWsUrl({
+        storedBase: 'https://paired.jarvis.local:8443/',
+        configuredWsUrl: 'wss://ignored.example/ws',
+        configuredApiBaseUrl: 'https://also-ignored.onrender.com',
+        pageProtocol: 'https:',
+        pageHost: 'jarvis-app.pages.dev',
+      })
+    ).toBe('wss://paired.jarvis.local:8443/ws');
   });
 });

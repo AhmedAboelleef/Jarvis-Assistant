@@ -3,10 +3,11 @@
 # Never commit secrets, personal databases, memory/chats, logs, certs, or venvs
 # ==============================================================================
 
-# --- Environment & Secrets (keep .env.example ONLY) ---
+# --- Environment & Secrets (keep .env example templates ONLY) ---
 .env
 .env.*
 !.env.example
+!.env.production.example
 *secret*.json
 *credentials*.json
 client_secret*.json

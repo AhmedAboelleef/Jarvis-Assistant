@@ -3,23 +3,72 @@ import type { WebSocketEnvelope } from '../types/api';
 
 export type WsConnectionState = 'connecting' | 'connected' | 'disconnected' | 'error';
 
-export function resolveWsUrl(): string {
-  const storedBase = getStoredServerUrl();
+export interface ResolveWsOptions {
+  storedBase?: string;
+  configuredWsUrl?: string;
+  configuredApiBaseUrl?: string;
+  pageProtocol?: string;
+  pageHost?: string;
+}
+
+function toWsEndpoint(httpOrWsUrl: string): string | null {
+  try {
+    const parsed = new URL(httpOrWsUrl);
+    let wsProto = parsed.protocol;
+    if (wsProto === 'https:') {
+      wsProto = 'wss:';
+    } else if (wsProto === 'http:') {
+      wsProto = 'ws:';
+    }
+    if (wsProto !== 'ws:' && wsProto !== 'wss:') {
+      return null;
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    const wsPath = basePath.endsWith('/ws') ? basePath : `${basePath}/ws`;
+    return `${wsProto}//${parsed.host}${wsPath}`;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWsUrl(options: ResolveWsOptions = {}): string {
+  const storedBase = options.storedBase ?? getStoredServerUrl();
   if (storedBase) {
-    try {
-      const parsed = new URL(storedBase);
-      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${wsProto}//${parsed.host}/ws`;
-    } catch {
-      // Fallback below
+    const resolved = toWsEndpoint(storedBase);
+    if (resolved) {
+      return resolved;
     }
   }
-  const configured = import.meta.env.VITE_WS_URL?.trim();
+
+  const pageProtocol =
+    options.pageProtocol ??
+    (typeof window !== 'undefined' ? window.location.protocol : 'http:');
+  const pageHost =
+    options.pageHost ??
+    (typeof window !== 'undefined' ? window.location.host : 'localhost:5173');
+
+  const configured =
+    options.configuredWsUrl ?? import.meta.env.VITE_WS_URL?.trim() ?? '';
   if (configured) {
+    if (pageProtocol === 'https:' && configured.startsWith('ws://')) {
+      return `wss://${configured.slice('ws://'.length)}`;
+    }
     return configured;
   }
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+
+  const configuredApiBase =
+    options.configuredApiBaseUrl ??
+    import.meta.env.VITE_API_BASE_URL?.trim() ??
+    '';
+  if (configuredApiBase) {
+    const resolved = toWsEndpoint(configuredApiBase);
+    if (resolved) {
+      return resolved;
+    }
+  }
+
+  const protocol = pageProtocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${pageHost}/ws`;
 }
 
 export interface WsClientCallbacks {

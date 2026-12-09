@@ -184,7 +184,7 @@ class ToolRegistry:
 
         if memory_service is not None:
             definitions.extend(self._build_memory_tools(memory_service))
-        if pc_agent_service is not None:
+        if pc_agent_service is not None and not pc_agent_service.settings.is_cloud_mode:
             definitions.extend(self._build_pc_agent_tools(pc_agent_service))
         if whatsapp_service is not None:
             definitions.extend(self._build_whatsapp_tools(whatsapp_service))

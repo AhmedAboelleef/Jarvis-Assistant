@@ -13,6 +13,7 @@ export interface HealthResponse {
   app_name: string;
   version: string;
   environment: string;
+  deployment_mode?: string;
   uptime_seconds: number;
   timestamp: string;
   database: DatabaseHealth;
@@ -361,6 +362,8 @@ export interface PCAgentStatusResponse {
   emergency_stopped: boolean;
   stop_reason: string | null;
   updated_at: string;
+  cloud_mode?: boolean;
+  pc_control_available?: boolean;
   token_ephemeral: boolean;
   allowed_apps: PCAllowedApp[];
   configured_games: PCConfiguredGame[];

@@ -7,13 +7,14 @@ import logging
 from typing import Any, Optional
 
 from sqlalchemy import desc, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import JarvisError, NotFoundError
 from app.db.models import ChatMessage, MemoryItem, MemorySettings
 from app.memory.secret_guard import assert_no_secrets
 from app.memory.vector_store import (
+    DatabaseVectorStore,
     LocalSQLiteVectorStore,
     TOKEN_RE,
     normalize_multilingual_text,
@@ -61,14 +62,23 @@ def _serialize_memory(item: MemoryItem, score: Optional[float] = None) -> dict[s
 
 
 class MemoryService:
-    """Manages persistent long-term memories in SQLite + local vector search."""
+    """Manages persistent long-term memories in SQLite/PostgreSQL + vector search."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        session_factory: Optional[sessionmaker[Session]] = None,
+    ) -> None:
         self._settings = settings
-        self._vector_store = LocalSQLiteVectorStore(settings.resolved_vector_db_path)
+        if session_factory is not None and (settings.uses_postgres or settings.is_cloud_mode):
+            self._vector_store: DatabaseVectorStore | LocalSQLiteVectorStore = DatabaseVectorStore(
+                session_factory
+            )
+        else:
+            self._vector_store = LocalSQLiteVectorStore(settings.resolved_vector_db_path)
 
     @property
-    def vector_store(self) -> LocalSQLiteVectorStore:
+    def vector_store(self) -> DatabaseVectorStore | LocalSQLiteVectorStore:
         return self._vector_store
 
     def _validate_category(self, category: str) -> str:
@@ -163,15 +173,20 @@ class MemoryService:
                 )
             )
             if existing_by_key is not None:
-                existing_by_key.content = clean_content
-                existing_by_key.content_hash = content_hash
-                existing_by_key.tags_json = json.dumps(clean_tags) if clean_tags else None
-                existing_by_key.approved = approved
-                existing_by_key.importance = max(existing_by_key.importance, clamped_importance)
-                existing_by_key.updated_at = now
-                db.commit()
-                db.refresh(existing_by_key)
-                self._vector_store.upsert(existing_by_key.id, clean_category, clean_content)
+                try:
+                    existing_by_key.content = clean_content
+                    existing_by_key.content_hash = content_hash
+                    existing_by_key.tags_json = json.dumps(clean_tags) if clean_tags else None
+                    existing_by_key.approved = approved
+                    existing_by_key.importance = max(existing_by_key.importance, clamped_importance)
+                    existing_by_key.updated_at = now
+                    db.flush()
+                    self._vector_store.upsert(existing_by_key.id, clean_category, clean_content, db=db)
+                    db.commit()
+                    db.refresh(existing_by_key)
+                except Exception:
+                    db.rollback()
+                    raise
                 return {
                     "action": "updated",
                     "deduplicated": True,
@@ -221,7 +236,7 @@ class MemoryService:
                         "memory": _serialize_memory(candidate, score=sim),
                     }
 
-        # 4. Insert new memory + index vector
+        # 4. Insert new memory + index vector atomically
         item = MemoryItem(
             category=clean_category,
             memory_key=clean_key,
@@ -232,11 +247,16 @@ class MemoryService:
             approved=approved,
             importance=clamped_importance,
         )
-        db.add(item)
-        db.commit()
-        db.refresh(item)
+        try:
+            db.add(item)
+            db.flush()
+            self._vector_store.upsert(item.id, clean_category, clean_content, db=db)
+            db.commit()
+            db.refresh(item)
+        except Exception:
+            db.rollback()
+            raise
 
-        self._vector_store.upsert(item.id, clean_category, clean_content)
         return {
             "action": "created",
             "deduplicated": False,
@@ -299,28 +319,42 @@ class MemoryService:
 
         assert_no_secrets(next_content, memory_key=next_key, tags=next_tags)
 
-        item.category = next_category
-        item.memory_key = next_key
-        item.content = next_content
-        item.content_hash = _compute_content_hash(next_content)
-        item.tags_json = json.dumps(next_tags) if next_tags else None
-        if approved is not None:
-            item.approved = approved
-        if importance is not None:
-            item.importance = max(1, min(10, int(importance)))
-        item.updated_at = datetime.now(timezone.utc)
+        try:
+            item.category = next_category
+            item.memory_key = next_key
+            item.content = next_content
+            item.content_hash = _compute_content_hash(next_content)
+            item.tags_json = json.dumps(next_tags) if next_tags else None
+            if approved is not None:
+                item.approved = approved
+            if importance is not None:
+                item.importance = max(1, min(10, int(importance)))
+            item.updated_at = datetime.now(timezone.utc)
 
-        db.commit()
-        db.refresh(item)
-        self._vector_store.upsert(item.id, item.category, item.content)
+            db.flush()
+            self._vector_store.upsert(item.id, item.category, item.content, db=db)
+            db.commit()
+            db.refresh(item)
+        except Exception:
+            db.rollback()
+            raise
         return _serialize_memory(item)
 
     def delete_memory(self, db: Session, memory_id: int) -> None:
-        """Delete a memory from SQLite and the local vector store."""
+        """Delete a memory from primary DB and vector store without leaving orphans."""
         item = self.get_memory(db, memory_id)
-        db.delete(item)
-        db.commit()
-        self._vector_store.delete(memory_id)
+        if isinstance(self._vector_store, DatabaseVectorStore):
+            try:
+                self._vector_store.delete(memory_id, db=db)
+                db.delete(item)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        else:
+            db.delete(item)
+            db.commit()
+            self._vector_store.delete(memory_id)
 
     def search_memories(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -29,6 +30,12 @@ from app.db.models import (
     WhatsAppContact,
 )
 from app.pc_agent import telemetry
+from app.services.leader_lock import (
+    release_lease,
+    resolve_holder_id,
+    try_acquire_or_renew_lease,
+    verify_active_lease_owner,
+)
 from app.services.system_service import record_system_event
 from app.whatsapp.security import ensure_utc, is_within_24h_window
 
@@ -52,6 +59,10 @@ VALID_TRIGGERS = {"date", "cron", "interval", "startup", "threshold"}
 VALID_OPERATORS = {"gt", "gte", "lt", "lte"}
 
 
+class _AutomationLeadershipLost(Exception):
+    """Internal control-flow signal raised when worker loses scheduler lease or shuts down."""
+
+
 class AutomationEngineService:
     """Manages persistent APScheduler jobs, startup automations, hardware thresholds, and history."""
 
@@ -63,6 +74,12 @@ class AutomationEngineService:
         self._pc_agent_service: Optional["PCAgentService"] = None
         self._whatsapp_service: Optional["WhatsAppService"] = None
         self._ws_manager: Optional["ConnectionManager"] = None
+        self._holder_id = resolve_holder_id(settings, "automation")
+        self._lease_ttl_seconds: int = 60
+        self._has_lease: bool = False
+        self._leadership_lost: bool = False
+        self._shutting_down: bool = False
+        self._inflight_tasks: set[asyncio.Task[Any]] = set()
 
     def bind_dependencies(
         self,
@@ -88,12 +105,50 @@ class AutomationEngineService:
     def scheduler_running(self) -> bool:
         return bool(self._scheduler and self._scheduler.running)
 
-    async def start(self, session_factory: sessionmaker) -> None:
-        """Start APScheduler, reload all persisted active tasks from SQLite, and run startup tasks."""
+    async def start(
+        self,
+        session_factory: sessionmaker,
+        *,
+        lease_ttl_seconds: int = 60,
+        heartbeat_interval_seconds: Optional[float] = None,
+    ) -> None:
+        """Start APScheduler if workers are enabled and this instance holds the DB leader lease."""
         self._session_factory = session_factory
+        self._lease_ttl_seconds = max(2, int(lease_ttl_seconds))
+        self._shutting_down = False
+        self._leadership_lost = False
+        self._has_lease = False
+        if not self._settings.resolved_background_workers_enabled:
+            logger.info("Automation scheduler disabled via ENABLE_BACKGROUND_WORKERS=false")
+            return
+
+        with session_factory() as db:
+            if not try_acquire_or_renew_lease(
+                db,
+                "automation_scheduler",
+                self._holder_id,
+                ttl_seconds=self._lease_ttl_seconds,
+            ):
+                logger.info("Automation scheduler lease held by another worker; skipping duplicate start")
+                return
+
+        self._has_lease = True
         default_tz = validate_timezone(self._settings.automation_default_timezone)
         self._scheduler = AsyncIOScheduler(timezone=default_tz)
         self._scheduler.start()
+
+        # Renew lease well before expiration regardless of threshold polling interval
+        renew_sec = (
+            max(0.1, float(heartbeat_interval_seconds))
+            if heartbeat_interval_seconds is not None
+            else max(1.0, min(20.0, self._lease_ttl_seconds / 3.0))
+        )
+        self._scheduler.add_job(
+            self._lease_heartbeat_job,
+            trigger=IntervalTrigger(seconds=renew_sec, timezone=default_tz),
+            id="__jarvis_lease_heartbeat__",
+            replace_existing=True,
+        )
 
         poll_sec = max(10, int(self._settings.automation_threshold_poll_seconds))
         self._scheduler.add_job(
@@ -103,31 +158,143 @@ class AutomationEngineService:
             replace_existing=True,
         )
 
-        with session_factory() as db:
-            active_tasks = (
-                db.query(AutomationTask)
-                .filter(AutomationTask.status == "active")
-                .all()
-            )
-            for task in active_tasks:
-                if task.trigger_type in {"date", "cron", "interval"}:
-                    self._schedule_task_in_apscheduler(db, task)
-                elif task.trigger_type == "startup":
-                    await self.execute_task(
-                        db,
-                        task,
-                        trigger_source="startup",
-                        bypass_confirmation=False,
-                    )
+        current = asyncio.current_task()
+        if current is not None:
+            self._inflight_tasks.add(current)
+        try:
+            with session_factory() as db:
+                active_tasks = (
+                    db.query(AutomationTask)
+                    .filter(AutomationTask.status == "active")
+                    .all()
+                )
+                for task in active_tasks:
+                    if self._shutting_down or self._leadership_lost or not self._has_active_lease_ownership(db):
+                        break
+                    if self._settings.is_cloud_mode and (
+                        task.kind == "pc_automation" or task.action_type.startswith("pc_")
+                    ):
+                        continue
+                    if task.trigger_type in {"date", "cron", "interval"}:
+                        self._schedule_task_in_apscheduler(db, task)
+                    elif task.trigger_type == "startup":
+                        await self.execute_task(
+                            db,
+                            task,
+                            trigger_source="startup",
+                            bypass_confirmation=False,
+                        )
+        finally:
+            if current is not None:
+                self._inflight_tasks.discard(current)
 
-    async def stop(self) -> None:
-        """Shut down APScheduler cleanly on backend teardown."""
+    async def _relinquish_leadership(self) -> None:
+        """Stop scheduler and cancel other in-flight jobs without releasing another holder's lease."""
+        self._leadership_lost = True
         if self._scheduler is not None:
             try:
                 self._scheduler.shutdown(wait=False)
             except Exception:
                 pass
             self._scheduler = None
+        current = asyncio.current_task()
+        for task in list(self._inflight_tasks):
+            if task is not current and not task.done():
+                task.cancel()
+
+    def _has_active_lease_ownership(self, db: Session) -> bool:
+        """Authoritative fencing check verifying this instance still holds an active lease."""
+        if self._shutting_down or self._leadership_lost:
+            return False
+        if not self._has_lease:
+            return True
+        if self._session_factory is not None:
+            with self._session_factory() as check_db:
+                return verify_active_lease_owner(check_db, "automation_scheduler", self._holder_id)
+        return verify_active_lease_owner(db, "automation_scheduler", self._holder_id)
+
+    def _ensure_lease_for_side_effect(self, db: Session, trigger_source: str) -> None:
+        """Abort scheduled/threshold/startup side effects immediately if lease was lost."""
+        if trigger_source in {"manual", "confirmation"} or not self._has_lease:
+            return
+        if not self._has_active_lease_ownership(db):
+            self._leadership_lost = True
+            if self._scheduler is not None:
+                try:
+                    self._scheduler.shutdown(wait=False)
+                except Exception:
+                    pass
+                self._scheduler = None
+            current = asyncio.current_task()
+            for task in list(self._inflight_tasks):
+                if task is not current and not task.done():
+                    task.cancel()
+            raise _AutomationLeadershipLost(
+                f"Worker {self._holder_id} lost automation_scheduler ownership before side effect."
+            )
+
+    async def _renew_lease_or_relinquish(self, db: Session) -> bool:
+        """Renew the leader lease or stop local scheduling if leadership was lost."""
+        if self._shutting_down or self._leadership_lost:
+            await self._relinquish_leadership()
+            return False
+        renewed = try_acquire_or_renew_lease(
+            db,
+            "automation_scheduler",
+            self._holder_id,
+            ttl_seconds=self._lease_ttl_seconds,
+        )
+        if not renewed:
+            logger.warning(
+                "Worker %s lost automation_scheduler lease; relinquishing local scheduler",
+                self._holder_id,
+            )
+            await self._relinquish_leadership()
+            return False
+        return True
+
+    async def stop(self, *, shutdown_timeout_seconds: float = 5.0) -> None:
+        """Shut down APScheduler cleanly, await in-flight jobs, and only then release owned lease."""
+        self._shutting_down = True
+        self._leadership_lost = True
+        if self._scheduler is not None:
+            try:
+                self._scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+            self._scheduler = None
+
+        current = asyncio.current_task()
+        pending = [
+            task for task in list(self._inflight_tasks)
+            if task is not current and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+
+        if pending:
+            _, still_pending = await asyncio.wait(
+                pending,
+                timeout=max(0.05, float(shutdown_timeout_seconds)),
+            )
+            still_running = list(still_pending)
+        else:
+            still_running = []
+
+        if still_running:
+            logger.warning(
+                "Automation shutdown timed out with %d in-flight job(s) still running; keeping lease unreleased",
+                len(still_running),
+            )
+            return
+
+        if self._has_lease and self._session_factory is not None:
+            try:
+                with self._session_factory() as db:
+                    release_lease(db, "automation_scheduler", self._holder_id)
+            except Exception:
+                pass
+        self._has_lease = False
 
     async def parse_natural_request(
         self,
@@ -178,6 +345,14 @@ class AutomationEngineService:
                 f"Action '{action_type}' is not in the JARVIS automation allowlist.",
                 status_code=403,
                 error_code="AUTOMATION_ACTION_FORBIDDEN",
+            )
+        if self._settings.is_cloud_mode and (
+            kind == "pc_automation" or action_type.startswith("pc_")
+        ):
+            raise JarvisError(
+                f"PC-dependent automation '{action_type}' is disabled in cloud mode.",
+                status_code=503,
+                error_code="PC_AGENT_LOCAL_ONLY",
             )
         if condition_operator not in VALID_OPERATORS:
             raise JarvisError("Invalid condition operator.", status_code=400, error_code="AUTOMATION_INVALID_OPERATOR")
@@ -275,20 +450,44 @@ class AutomationEngineService:
             except Exception:
                 pass
 
-    async def _scheduled_job_runner(self, task_id: str) -> None:
+    async def _lease_heartbeat_job(self) -> None:
         if self._session_factory is None:
             return
         with self._session_factory() as db:
-            task = db.query(AutomationTask).filter(AutomationTask.id == task_id).first()
-            if task is None or task.status != "active":
-                return
-            await self.execute_task(db, task, trigger_source="scheduler")
+            await self._renew_lease_or_relinquish(db)
+
+    async def _scheduled_job_runner(self, task_id: str) -> None:
+        if self._session_factory is None or self._shutting_down or self._leadership_lost:
+            return
+        current = asyncio.current_task()
+        if current is not None:
+            self._inflight_tasks.add(current)
+        try:
+            with self._session_factory() as db:
+                if not await self._renew_lease_or_relinquish(db):
+                    return
+                task = db.query(AutomationTask).filter(AutomationTask.id == task_id).first()
+                if task is None or task.status != "active":
+                    return
+                await self.execute_task(db, task, trigger_source="scheduler")
+        finally:
+            if current is not None:
+                self._inflight_tasks.discard(current)
 
     async def _threshold_poll_job(self) -> None:
-        if self._session_factory is None:
+        if self._session_factory is None or self._shutting_down or self._leadership_lost:
             return
-        with self._session_factory() as db:
-            await self.evaluate_thresholds(db)
+        current = asyncio.current_task()
+        if current is not None:
+            self._inflight_tasks.add(current)
+        try:
+            with self._session_factory() as db:
+                if not await self._renew_lease_or_relinquish(db):
+                    return
+                await self.evaluate_thresholds(db)
+        finally:
+            if current is not None:
+                self._inflight_tasks.discard(current)
 
     def list_tasks(self, db: Session, status_filter: str = "all", limit: int = 80) -> list[dict[str, Any]]:
         query = db.query(AutomationTask)
@@ -366,7 +565,13 @@ class AutomationEngineService:
         trigger_source: str = "manual",
         bypass_confirmation: bool = False,
     ) -> dict[str, Any]:
-        """Execute an automation task, respecting confirmation gates, PC safety rules, and history logging."""
+        """Execute an automation task, respecting confirmation gates, lease fencing, and history logging."""
+        try:
+            self._ensure_lease_for_side_effect(db, trigger_source)
+        except _AutomationLeadershipLost as exc:
+            logger.warning("%s", exc)
+            return {"task": self.serialize_task(task), "history": None, "status": "aborted_lease_loss"}
+
         now = datetime.now(timezone.utc)
         params = json.loads(task.action_params_json or "{}")
 
@@ -394,6 +599,7 @@ class AutomationEngineService:
                 task=task,
                 title=f"Approval Needed: {task.title}",
                 body=summary,
+                trigger_source=trigger_source,
             )
             return {
                 "task": self.serialize_task(task),
@@ -406,9 +612,16 @@ class AutomationEngineService:
         channels: list[str] = []
 
         try:
+            self._ensure_lease_for_side_effect(db, trigger_source)
             if task.action_type == "notify":
                 msg = str(params.get("message") or task.description or task.title)
-                channels = await self._deliver_notification(db, task=task, title=task.title, body=msg)
+                channels = await self._deliver_notification(
+                    db,
+                    task=task,
+                    title=task.title,
+                    body=msg,
+                    trigger_source=trigger_source,
+                )
                 summary = msg
             elif task.action_type == "daily_summary":
                 summary, details = self._build_daily_summary(db)
@@ -417,6 +630,7 @@ class AutomationEngineService:
                     task=task,
                     title=task.title,
                     body=summary,
+                    trigger_source=trigger_source,
                 )
             elif task.action_type == "pc_open_app":
                 if self._pc_agent_service is None:
@@ -475,6 +689,13 @@ class AutomationEngineService:
             else:
                 task.status = "active"
 
+        except _AutomationLeadershipLost as exc:
+            logger.warning("%s", exc)
+            db.rollback()
+            return {"task": self.serialize_task(task), "history": None, "status": "aborted_lease_loss"}
+        except asyncio.CancelledError:
+            db.rollback()
+            raise
         except JarvisError as exc:
             exec_status = (
                 "blocked_emergency_stop"
@@ -531,8 +752,19 @@ class AutomationEngineService:
         results: list[dict[str, Any]] = []
 
         for task in threshold_tasks:
+            if not self._has_active_lease_ownership(db):
+                db.rollback()
+                self._leadership_lost = True
+                results.append({"task_id": task.id, "status": "aborted_lease_loss"})
+                break
+
             metric_val, sensor_note = _extract_metric_value(snap, task.condition_metric or "")
             if metric_val is None:
+                if not self._has_active_lease_ownership(db):
+                    db.rollback()
+                    self._leadership_lost = True
+                    results.append({"task_id": task.id, "status": "aborted_lease_loss"})
+                    break
                 task.last_status = "sensor_unavailable"
                 task.last_error = sensor_note
                 db.commit()
@@ -554,7 +786,11 @@ class AutomationEngineService:
                 or (op == "lte" and metric_val <= threshold)
             )
             if breached:
-                triggered_count += 1
+                if not self._has_active_lease_ownership(db):
+                    db.rollback()
+                    self._leadership_lost = True
+                    results.append({"task_id": task.id, "status": "aborted_lease_loss", "value": metric_val})
+                    break
                 params = json.loads(task.action_params_json or "{}")
                 params["message"] = (
                     f"{task.title}: observed {task.condition_metric}={metric_val} "
@@ -563,7 +799,17 @@ class AutomationEngineService:
                 task.action_params_json = json.dumps(params)
                 db.commit()
                 outcome = await self.execute_task(db, task, trigger_source="threshold")
-                results.append({"task_id": task.id, "status": outcome["history"]["status"], "value": metric_val})
+                history = outcome.get("history") if isinstance(outcome, dict) else None
+                outcome_status = (
+                    history.get("status")
+                    if isinstance(history, dict) and history.get("status") is not None
+                    else (outcome.get("status") if isinstance(outcome, dict) else None) or "unknown"
+                )
+                if outcome_status == "aborted_lease_loss":
+                    results.append({"task_id": task.id, "status": "aborted_lease_loss", "value": metric_val})
+                    break
+                triggered_count += 1
+                results.append({"task_id": task.id, "status": outcome_status, "value": metric_val})
             else:
                 results.append({"task_id": task.id, "status": "within_threshold", "value": metric_val})
 
@@ -601,7 +847,9 @@ class AutomationEngineService:
         task: AutomationTask,
         title: str,
         body: str,
+        trigger_source: str = "manual",
     ) -> list[str]:
+        self._ensure_lease_for_side_effect(db, trigger_source)
         delivered: list[str] = ["hud"]
         ev = record_system_event(
             db,
@@ -638,6 +886,7 @@ class AutomationEngineService:
                 target_phone = contact.wa_id if contact else None
 
             if target_phone:
+                self._ensure_lease_for_side_effect(db, trigger_source)
                 try:
                     contact_row = (
                         db.query(WhatsAppContact)

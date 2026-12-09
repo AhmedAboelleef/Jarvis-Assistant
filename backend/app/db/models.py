@@ -500,3 +500,43 @@ class WebResearchRecord(Base):
         default=utc_now,
         index=True,
     )
+
+
+class MemoryVector(Base):
+    """Database-backed embedding vector for semantic memory search in cloud/PostgreSQL deployments."""
+
+    __tablename__ = "memory_vectors"
+
+    memory_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("memory_items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    category: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    vector_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class SchedulerLease(Base):
+    """Distributed leader lease preventing duplicate automation/WhatsApp background loops."""
+
+    __tablename__ = "scheduler_leases"
+
+    lease_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    holder_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )

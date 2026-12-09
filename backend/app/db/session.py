@@ -14,12 +14,14 @@ logger = logging.getLogger("jarvis.db")
 
 
 def create_db_engine(database_url: str) -> Engine:
-    """Create a SQLAlchemy engine configured appropriately for SQLite or other dialects."""
+    """Create a SQLAlchemy engine configured appropriately for SQLite or PostgreSQL."""
     is_sqlite = database_url.startswith("sqlite")
-    connect_args = {"check_same_thread": False} if is_sqlite else {}
-    engine = create_engine(database_url, connect_args=connect_args, future=True)
-
     if is_sqlite:
+        engine = create_engine(
+            database_url,
+            connect_args={"check_same_thread": False, "timeout": 15.0},
+            future=True,
+        )
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
@@ -28,6 +30,14 @@ def create_db_engine(database_url: str) -> Engine:
             if ":memory:" not in database_url:
                 cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
+    else:
+        # Neon / hosted PostgreSQL serverless pools recycle idle connections cleanly with pre_ping
+        engine = create_engine(
+            database_url,
+            pool_pre_ping=True,
+            pool_recycle=300,
+            future=True,
+        )
 
     return engine
 

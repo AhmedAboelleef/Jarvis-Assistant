@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
+from app.services.leader_lock import (
+    release_lease,
+    resolve_holder_id,
+    try_acquire_or_renew_lease,
+    verify_active_lease_owner,
+)
 from app.core.exceptions import JarvisError
 from app.db.models import WhatsAppContact, WhatsAppMessageLog, WhatsAppScheduledItem
 from app.services.system_service import record_system_event
@@ -34,6 +41,21 @@ CONFIRM_CMD_PATTERN = re.compile(
     r"^(approve|confirm|reject|cancel)\s+([a-zA-Z0-9_-]{6,64})$",
     re.IGNORECASE,
 )
+_dispatch_fencing_check: ContextVar[Optional[Callable[[], bool]]] = ContextVar(
+    "_whatsapp_dispatch_fencing_check",
+    default=None,
+)
+
+
+def _assert_active_scheduled_send() -> None:
+    """Prevent scheduled dispatch coroutines from sending outbound WhatsApp after lease loss."""
+    fencing_fn = _dispatch_fencing_check.get()
+    if fencing_fn is not None and not fencing_fn():
+        raise JarvisError(
+            "Outbound scheduled WhatsApp send aborted: scheduler lease ownership lost.",
+            status_code=409,
+            error_code="WHATSAPP_LEASE_LOST",
+        )
 
 
 class WhatsAppService:
@@ -51,6 +73,14 @@ class WhatsAppService:
         self._ai_service = ai_service
         self._pc_agent_service = pc_agent_service
         self.client = client or MetaWhatsAppClient(settings)
+        self._holder_id = resolve_holder_id(settings, "whatsapp")
+        self._is_leader = False
+        self._inflight_dispatch_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def is_leader(self) -> bool:
+        """Return True when this instance currently holds the WhatsApp scheduler lease."""
+        return self._is_leader
 
     def bind_dependencies(
         self,
@@ -298,6 +328,7 @@ class WhatsAppService:
             )
             raise JarvisError(msg, status_code=403, error_code="WHATSAPP_OUTSIDE_24H_WINDOW")
 
+        _assert_active_scheduled_send()
         try:
             sent = await self.client.send_text_message(to_wa_id=wa_id, body=clean_body)
         except JarvisError as exc:
@@ -365,6 +396,7 @@ class WhatsAppService:
             if body_params
             else f"[Template: {clean_tpl}]"
         )
+        _assert_active_scheduled_send()
         try:
             sent = await self.client.send_template_message(
                 to_wa_id=wa_id,
@@ -731,7 +763,33 @@ class WhatsAppService:
         db.refresh(item)
         return self.serialize_scheduled(item)
 
-    async def process_due_scheduled_items(self, db: Session, now: Optional[datetime] = None) -> dict[str, Any]:
+    def _verify_scheduler_ownership(
+        self,
+        db: Session,
+        *,
+        require_lease: bool,
+        lease_session_factory: Optional[sessionmaker],
+        lease_lost_event: Optional[asyncio.Event],
+    ) -> bool:
+        """Verify lease ownership right before external side effects when executing under scheduler lease."""
+        if not require_lease:
+            return True
+        if lease_lost_event is not None and lease_lost_event.is_set():
+            return False
+        if lease_session_factory is not None:
+            with lease_session_factory() as check_db:
+                return verify_active_lease_owner(check_db, "whatsapp_scheduler", self._holder_id)
+        return verify_active_lease_owner(db, "whatsapp_scheduler", self._holder_id)
+
+    async def process_due_scheduled_items(
+        self,
+        db: Session,
+        now: Optional[datetime] = None,
+        *,
+        require_lease: bool = False,
+        lease_session_factory: Optional[sessionmaker] = None,
+        lease_lost_event: Optional[asyncio.Event] = None,
+    ) -> dict[str, Any]:
         """Deliver all due reminders and scheduled notifications honoring 24h & template policy."""
         current = ensure_utc(now or datetime.now(timezone.utc))
         due_items = (
@@ -742,9 +800,29 @@ class WhatsAppService:
 
         dispatched = 0
         failed = 0
+        aborted_lease_loss = False
         results: list[dict[str, Any]] = []
 
         for item in due_items:
+            if not self._verify_scheduler_ownership(
+                db,
+                require_lease=require_lease,
+                lease_session_factory=lease_session_factory,
+                lease_lost_event=lease_lost_event,
+            ):
+                aborted_lease_loss = True
+                self._is_leader = False
+                if lease_lost_event is not None:
+                    lease_lost_event.set()
+                logger.warning(
+                    "Aborting remaining WhatsApp scheduled dispatch: worker %s no longer holds lease",
+                    self._holder_id,
+                )
+                break
+
+            db.refresh(item)
+            if item.status not in {"pending", "active_recurring"}:
+                continue
             if ensure_utc(item.next_run_at) > current:
                 continue
 
@@ -753,6 +831,19 @@ class WhatsAppService:
             delivery_type = "reminder" if item.kind == "reminder" else "scheduled_notification"
 
             try:
+                # Re-verify lease ownership immediately prior to outbound network send
+                if not self._verify_scheduler_ownership(
+                    db,
+                    require_lease=require_lease,
+                    lease_session_factory=lease_session_factory,
+                    lease_lost_event=lease_lost_event,
+                ):
+                    aborted_lease_loss = True
+                    self._is_leader = False
+                    if lease_lost_event is not None:
+                        lease_lost_event.set()
+                    break
+
                 if item.use_template or (not within_window and item.template_name):
                     tpl = item.template_name or self._settings.whatsapp_default_template_name
                     await self.send_template(
@@ -779,7 +870,17 @@ class WhatsAppService:
                     item.status = "sent"
                 dispatched += 1
                 results.append({"id": item.id, "status": item.status, "wa_id": item.wa_id})
+            except asyncio.CancelledError:
+                db.rollback()
+                raise
             except JarvisError as exc:
+                if exc.error_code == "WHATSAPP_LEASE_LOST":
+                    db.rollback()
+                    aborted_lease_loss = True
+                    self._is_leader = False
+                    if lease_lost_event is not None:
+                        lease_lost_event.set()
+                    break
                 item.last_run_at = current
                 item.last_error = f"{exc.error_code}: {exc.message}"
                 if exc.error_code in {
@@ -798,19 +899,215 @@ class WhatsAppService:
             item.updated_at = current
             db.commit()
 
-        return {"checked_at": current.isoformat(), "dispatched": dispatched, "failed": failed, "results": results}
+        return {
+            "checked_at": current.isoformat(),
+            "dispatched": dispatched,
+            "failed": failed,
+            "aborted_lease_loss": aborted_lease_loss,
+            "results": results,
+        }
 
-    async def run_scheduler_loop(self, session_factory: sessionmaker, poll_seconds: float = 15.0) -> None:
-        """Background asyncio loop delivering due reminders and scheduled notifications."""
-        while True:
+    async def _run_dispatch_cycle_with_heartbeat(
+        self,
+        session_factory: sessionmaker,
+        *,
+        lease_ttl: int,
+        hb_interval: float,
+        shutdown_timeout_seconds: float,
+        shutdown_state: Optional[dict[str, bool]] = None,
+    ) -> tuple[bool, bool]:
+        """Run one due-item dispatch cycle under an independent lease renewal heartbeat.
+
+        Returns (lease_lost, unsafe_to_release) and propagates unsafe shutdown state via
+        `shutdown_state` even when external asyncio cancellation unwinds the caller.
+        """
+        lease_lost_event = asyncio.Event()
+        dispatch_done = asyncio.Event()
+        wake_event = asyncio.Event()
+
+        def _fencing_ok() -> bool:
+            if lease_lost_event.is_set():
+                return False
+            with session_factory() as check_db:
+                return verify_active_lease_owner(check_db, "whatsapp_scheduler", self._holder_id)
+
+        async def _dispatch_coro() -> None:
+            token = _dispatch_fencing_check.set(_fencing_ok)
             try:
-                await asyncio.sleep(poll_seconds)
                 with session_factory() as db:
-                    await self.process_due_scheduled_items(db)
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("WhatsApp scheduler loop iteration failed")
+                    await self.process_due_scheduled_items(
+                        db,
+                        require_lease=True,
+                        lease_session_factory=session_factory,
+                        lease_lost_event=lease_lost_event,
+                    )
+            finally:
+                _dispatch_fencing_check.reset(token)
+
+        dispatch_task = asyncio.create_task(_dispatch_coro())
+        self._inflight_dispatch_tasks.add(dispatch_task)
+        dispatch_task.add_done_callback(self._inflight_dispatch_tasks.discard)
+        dispatch_task.add_done_callback(lambda _t: wake_event.set())
+
+        async def _heartbeat_coro() -> None:
+            while not dispatch_done.is_set():
+                try:
+                    await asyncio.wait_for(dispatch_done.wait(), timeout=hb_interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                with session_factory() as hb_db:
+                    renewed = try_acquire_or_renew_lease(
+                        hb_db,
+                        "whatsapp_scheduler",
+                        self._holder_id,
+                        ttl_seconds=lease_ttl,
+                    )
+                if not renewed:
+                    logger.warning(
+                        "Worker %s lost whatsapp_scheduler lease during in-flight dispatch; halting dispatch",
+                        self._holder_id,
+                    )
+                    lease_lost_event.set()
+                    self._is_leader = False
+                    if not dispatch_task.done():
+                        dispatch_task.cancel()
+                    wake_event.set()
+                    break
+
+        heartbeat_task = asyncio.create_task(_heartbeat_coro())
+        unsafe_to_release = False
+        bound_wait = max(0.05, float(shutdown_timeout_seconds))
+
+        try:
+            # Wait on wake_event (fired on dispatch completion OR lease loss) so external
+            # cancellation or lease loss never hangs indefinitely waiting on dispatch_task.
+            await wake_event.wait()
+
+            if lease_lost_event.is_set() and not dispatch_task.done():
+                await asyncio.wait({dispatch_task}, timeout=bound_wait)
+                unsafe_to_release = not dispatch_task.done()
+                if unsafe_to_release:
+                    if shutdown_state is not None:
+                        shutdown_state["unsafe_to_release"] = True
+                    logger.warning(
+                        "WhatsApp dispatch did not terminate within %.1fs after lease loss; leaving lease unreleased",
+                        shutdown_timeout_seconds,
+                    )
+                else:
+                    try:
+                        dispatch_task.result()
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            elif dispatch_task.done():
+                if dispatch_task.cancelled():
+                    if not lease_lost_event.is_set():
+                        raise asyncio.CancelledError()
+                else:
+                    exc = dispatch_task.exception()
+                    if exc is not None:
+                        raise exc
+        except asyncio.CancelledError:
+            # External shutdown cancellation ALWAYS cleans up, bounds wait, propagates unsafe
+            # state, and re-raises CancelledError even if lease loss had already occurred.
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+            if not dispatch_task.done():
+                dispatch_task.cancel()
+                await asyncio.wait({dispatch_task}, timeout=bound_wait)
+            unsafe_to_release = not dispatch_task.done()
+            if shutdown_state is not None and unsafe_to_release:
+                shutdown_state["unsafe_to_release"] = True
+            if not unsafe_to_release:
+                try:
+                    dispatch_task.result()
+                except (asyncio.CancelledError, Exception):
+                    pass
+            else:
+                logger.warning(
+                    "WhatsApp dispatch did not terminate within %.1fs during shutdown; leaving lease unreleased",
+                    shutdown_timeout_seconds,
+                )
+            raise
+        finally:
+            dispatch_done.set()
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+        return lease_lost_event.is_set(), unsafe_to_release
+
+    async def run_scheduler_loop(
+        self,
+        session_factory: sessionmaker,
+        poll_seconds: float = 15.0,
+        *,
+        lease_ttl_seconds: Optional[int] = None,
+        stop_on_lease_loss: bool = False,
+        heartbeat_interval_seconds: Optional[float] = None,
+        shutdown_timeout_seconds: float = 5.0,
+    ) -> None:
+        """Background asyncio loop delivering due reminders and scheduled notifications."""
+        if not self._settings.resolved_background_workers_enabled:
+            logger.info("WhatsApp scheduler loop disabled via ENABLE_BACKGROUND_WORKERS=false")
+            return
+        lease_ttl = (
+            max(2, int(lease_ttl_seconds))
+            if lease_ttl_seconds is not None
+            else max(30, int(poll_seconds * 3))
+        )
+        hb_interval = (
+            max(0.05, float(heartbeat_interval_seconds))
+            if heartbeat_interval_seconds is not None
+            else max(0.2, min(10.0, lease_ttl / 3.0))
+        )
+        shutdown_state = {"unsafe_to_release": False}
+        try:
+            while True:
+                try:
+                    await asyncio.sleep(poll_seconds)
+                    with session_factory() as db:
+                        acquired = try_acquire_or_renew_lease(
+                            db,
+                            "whatsapp_scheduler",
+                            self._holder_id,
+                            ttl_seconds=lease_ttl,
+                        )
+                    if not acquired:
+                        if self._is_leader:
+                            logger.warning(
+                                "Worker %s lost whatsapp_scheduler lease; relinquishing dispatch",
+                                self._holder_id,
+                            )
+                            self._is_leader = False
+                            if stop_on_lease_loss:
+                                break
+                        continue
+                    self._is_leader = True
+                    lease_lost, cycle_unsafe = await self._run_dispatch_cycle_with_heartbeat(
+                        session_factory,
+                        lease_ttl=lease_ttl,
+                        hb_interval=hb_interval,
+                        shutdown_timeout_seconds=shutdown_timeout_seconds,
+                        shutdown_state=shutdown_state,
+                    )
+                    if cycle_unsafe:
+                        shutdown_state["unsafe_to_release"] = True
+                    if lease_lost and stop_on_lease_loss:
+                        break
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.exception("WhatsApp scheduler loop iteration failed")
+        finally:
+            self._is_leader = False
+            has_inflight = any(not task.done() for task in self._inflight_dispatch_tasks)
+            if not shutdown_state["unsafe_to_release"] and not has_inflight:
+                try:
+                    with session_factory() as db:
+                        release_lease(db, "whatsapp_scheduler", self._holder_id)
+                except Exception:
+                    pass
 
     def list_message_logs(self, db: Session, limit: int = 50) -> list[dict[str, Any]]:
         rows = (

@@ -2,7 +2,8 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Optional
+from urllib.parse import urlsplit
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,11 +18,18 @@ class Settings(BaseSettings):
 
     app_name: str = Field(default="JARVIS", alias="APP_NAME")
     app_env: str = Field(default="development", alias="APP_ENV")
+    deployment_mode: str = Field(default="auto", alias="DEPLOYMENT_MODE")
+    render_env: str = Field(default="", alias="RENDER")
     app_version: str = Field(default="0.1.0", alias="APP_VERSION")
     debug: bool = Field(default=True, alias="DEBUG")
 
     backend_host: str = Field(default="127.0.0.1", alias="BACKEND_HOST")
     backend_port: int = Field(default=8000, alias="BACKEND_PORT")
+    port: Optional[int] = Field(default=None, alias="PORT")
+    enable_background_workers: Optional[bool] = Field(
+        default=None, alias="ENABLE_BACKGROUND_WORKERS"
+    )
+    scheduler_leader_id: str = Field(default="", alias="SCHEDULER_LEADER_ID")
 
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_file: str = Field(default="logs/jarvis.log", alias="LOG_FILE")
@@ -196,9 +204,79 @@ class Settings(BaseSettings):
     )
 
     @property
+    def is_production(self) -> bool:
+        """Return True when running in a production environment."""
+        return self.app_env.strip().lower() in {"production", "prod"}
+
+    @property
+    def is_cloud_mode(self) -> bool:
+        """Return True when deployed in cloud mode (Render/hosted Linux), preserving local Windows mode."""
+        mode = self.deployment_mode.strip().lower()
+        if mode == "cloud":
+            return True
+        if mode == "local":
+            return False
+        return self.render_env.strip().lower() in {"1", "true", "yes"} or self.is_production
+
+    @property
+    def resolved_host(self) -> str:
+        """Bind to 0.0.0.0 in cloud mode unless an explicit non-loopback host is configured."""
+        if self.is_cloud_mode and self.backend_host.strip() in {"127.0.0.1", "localhost", ""}:
+            return "0.0.0.0"
+        return self.backend_host
+
+    @property
+    def resolved_port(self) -> int:
+        """Prefer cloud hosting PORT env var when provided, falling back to BACKEND_PORT."""
+        return int(self.port) if self.port is not None else int(self.backend_port)
+
+    @property
+    def resolved_debug(self) -> bool:
+        """Force DEBUG off in cloud and production environments."""
+        if self.is_cloud_mode or self.is_production:
+            return False
+        return self.debug
+
+    @property
+    def resolved_background_workers_enabled(self) -> bool:
+        """Return whether background automation/WhatsApp loops should run in this process."""
+        if self.enable_background_workers is not None:
+            return bool(self.enable_background_workers)
+        return True
+
+    @property
     def cors_origins_list(self) -> List[str]:
-        """Parse comma-separated CORS origins into a clean list."""
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        """Parse comma-separated CORS origins into a clean list (without trailing slashes)."""
+        return [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def validated_cors_origins(self) -> List[str]:
+        """Validate CORS origins strictly in cloud/production mode (HTTPS for non-loopback)."""
+        origins = self.cors_origins_list
+        if self.is_cloud_mode or self.is_production:
+            for origin in origins:
+                if "*" in origin:
+                    raise ValueError(
+                        "Wildcard CORS origins (including '*') are not permitted in cloud/production mode with credentials enabled."
+                    )
+                parsed = urlsplit(origin)
+                hostname = (parsed.hostname or "").lower()
+                if not parsed.netloc or not hostname or parsed.username or parsed.password:
+                    raise ValueError(
+                        f"Invalid production CORS origin '{origin}': malformed host or embedded credentials."
+                    )
+                if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+                    raise ValueError(
+                        f"Invalid production CORS origin '{origin}': origins must not include paths, queries, or fragments."
+                    )
+                if parsed.scheme == "https":
+                    continue
+                if parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1", "::1"}:
+                    continue
+                raise ValueError(
+                    f"Invalid production CORS origin '{origin}': non-loopback production origins must use https://."
+                )
+        return origins
 
     @property
     def ai_fallback_list(self) -> List[str]:
@@ -222,32 +300,48 @@ class Settings(BaseSettings):
         return p
 
     @property
-    def resolved_log_file(self) -> Path:
-        """Resolve log file path relative to project root when not absolute."""
-        log_path = Path(self.log_file)
+    def resolved_log_file(self) -> Optional[Path]:
+        """Resolve log file path locally; omit default ephemeral file logging in cloud mode."""
+        raw_log_file = self.log_file.strip()
+        if not raw_log_file:
+            return None
+        if self.is_cloud_mode and raw_log_file == "logs/jarvis.log":
+            return None
+        log_path = Path(raw_log_file)
         if not log_path.is_absolute():
             log_path = PROJECT_ROOT / log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
         return log_path
 
     @property
+    def uses_postgres(self) -> bool:
+        """Return True when the configured database targets PostgreSQL."""
+        return self.resolved_database_url.startswith("postgresql")
+
+    @property
     def resolved_database_url(self) -> str:
-        """Resolve relative SQLite file URLs against project root and ensure parent dir exists."""
+        """Normalize Postgres/Neon URLs and resolve relative SQLite paths against project root."""
+        raw_url = self.database_url.strip()
+        if raw_url.startswith("postgres://"):
+            return "postgresql+psycopg://" + raw_url[len("postgres://") :]
+        if raw_url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + raw_url[len("postgresql://") :]
+
         prefix = "sqlite:///./"
-        if self.database_url.startswith(prefix):
-            rel_path = self.database_url[len(prefix) :]
+        if raw_url.startswith(prefix):
+            rel_path = raw_url[len(prefix) :]
             abs_path = (PROJECT_ROOT / rel_path).resolve()
             abs_path.parent.mkdir(parents=True, exist_ok=True)
             return f"sqlite:///{abs_path.as_posix()}"
 
         abs_prefix = "sqlite:///"
-        if self.database_url.startswith(abs_prefix) and not self.database_url.endswith(":memory:"):
-            raw_path = self.database_url[len(abs_prefix) :]
+        if raw_url.startswith(abs_prefix) and not raw_url.endswith(":memory:"):
+            raw_path = raw_url[len(abs_prefix) :]
             db_path = Path(raw_path)
             if db_path.parent:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        return self.database_url
+        return raw_url
 
 
 @lru_cache

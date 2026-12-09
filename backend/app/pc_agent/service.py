@@ -33,6 +33,15 @@ class PCAgentService:
     def settings(self) -> Settings:
         return self._settings
 
+    def assert_local_pc_available(self, action: str = "pc_control") -> None:
+        """Block Windows PC control actions when running in cloud deployment mode."""
+        if self._settings.is_cloud_mode:
+            raise JarvisError(
+                f"PC Agent action '{action}' is unavailable in cloud mode; run JARVIS locally on Windows.",
+                status_code=503,
+                error_code="PC_AGENT_LOCAL_ONLY",
+            )
+
     def get_or_init_state(self, db: Session):
         return get_or_init_pc_state(db)
 
@@ -45,10 +54,29 @@ class PCAgentService:
             .count()
         )
         total_logs = db.query(PCActionLog).count()
+        if self._settings.is_cloud_mode:
+            return {
+                "emergency_stopped": bool(state.emergency_stopped),
+                "stop_reason": state.stop_reason,
+                "updated_at": state.updated_at.isoformat(),
+                "cloud_mode": True,
+                "pc_control_available": False,
+                "token_ephemeral": False,
+                "allowed_apps": [],
+                "configured_games": [],
+                "allowed_domains": [],
+                "allowed_dirs": [],
+                "predefined_powershell": [],
+                "approved_scripts": [],
+                "pending_confirmations_count": pending_count,
+                "total_logs_count": total_logs,
+            }
         return {
             "emergency_stopped": bool(state.emergency_stopped),
             "stop_reason": state.stop_reason,
             "updated_at": state.updated_at.isoformat(),
+            "cloud_mode": self._settings.is_cloud_mode,
+            "pc_control_available": not self._settings.is_cloud_mode,
             "token_ephemeral": self.security.is_ephemeral_token,
             "allowed_apps": apps.list_allowed_apps(),
             "configured_games": list(apps.parse_configured_games(self._settings).values()),
@@ -64,6 +92,7 @@ class PCAgentService:
 
     def emergency_stop(self, db: Session, reason: str = "User triggered Emergency STOP", actor: str = "user") -> dict[str, Any]:
         """Immediately halt all PC Agent execution and terminate active automation subprocesses."""
+        self.assert_local_pc_available("emergency_stop")
         state = get_or_init_pc_state(db)
         state.emergency_stopped = True
         state.stop_reason = reason.strip() or "Emergency STOP triggered"
@@ -99,6 +128,7 @@ class PCAgentService:
 
     def emergency_resume(self, db: Session, actor: str = "user") -> dict[str, Any]:
         """Clear Emergency STOP and re-enable allowlisted PC Agent operations."""
+        self.assert_local_pc_available("emergency_resume")
         state = get_or_init_pc_state(db)
         state.emergency_stopped = False
         state.stop_reason = None
@@ -119,11 +149,13 @@ class PCAgentService:
 
     def get_telemetry(self, db: Session, *, include_processes: bool = True, process_limit: int = 12) -> dict[str, Any]:
         """Read real-time hardware telemetry via psutil and nvidia-smi."""
+        self.assert_local_pc_available("get_telemetry")
         data = telemetry.collect_telemetry(include_processes=include_processes, process_limit=process_limit)
         data["emergency_stopped"] = bool(get_or_init_pc_state(db).emergency_stopped)
         return data
 
     def list_processes(self, limit: int = 15, sort_by: str = "cpu") -> list[dict[str, Any]]:
+        self.assert_local_pc_available("list_processes")
         return telemetry.list_processes(limit=limit, sort_by=sort_by)
 
     def _run_logged(
@@ -137,6 +169,7 @@ class PCAgentService:
         fn: Any,
         requires_confirmation: bool = False,
     ) -> dict[str, Any]:
+        self.assert_local_pc_available(action)
         ensure_not_emergency_stopped(db, action=action, category=category, target=target, actor=actor)
         try:
             result = fn()
@@ -197,6 +230,7 @@ class PCAgentService:
         )
 
     def list_windows(self) -> list[dict[str, Any]]:
+        self.assert_local_pc_available("list_windows")
         return apps.list_open_windows()
 
     def switch_window(self, db: Session, target: str, actor: str = "user") -> dict[str, Any]:
@@ -298,6 +332,7 @@ class PCAgentService:
                 )
 
     def _execute_sensitive(self, action: str, target: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.assert_local_pc_available(action)
         if action == "close_app":
             return apps.close_app(target)
         if action == "rename_file":
@@ -324,6 +359,7 @@ class PCAgentService:
         actor: str = "user",
     ) -> dict[str, Any]:
         """Queue a sensitive action for explicit user approval (never executes implicitly)."""
+        self.assert_local_pc_available(action)
         ensure_not_emergency_stopped(db, action=action, category=category, target=target, actor=actor)
         clean_params = dict(params or {})
         try:
@@ -369,6 +405,7 @@ class PCAgentService:
         }
 
     def list_confirmations(self, db: Session, status_filter: str = "pending", limit: int = 30) -> list[dict[str, Any]]:
+        self.assert_local_pc_available("list_confirmations")
         query = db.query(PCPendingConfirmation)
         if status_filter and status_filter != "all":
             query = query.filter(PCPendingConfirmation.status == status_filter)
@@ -376,6 +413,7 @@ class PCAgentService:
         return [self.serialize_confirmation(row) for row in rows]
 
     def approve_confirmation(self, db: Session, confirmation_id: str, actor: str = "user") -> dict[str, Any]:
+        self.assert_local_pc_available("approve_confirmation")
         pending = db.query(PCPendingConfirmation).filter(PCPendingConfirmation.id == confirmation_id).first()
         if pending is None:
             raise JarvisError("Confirmation request not found.", status_code=404, error_code="PC_CONFIRMATION_NOT_FOUND")
@@ -418,6 +456,7 @@ class PCAgentService:
         }
 
     def reject_confirmation(self, db: Session, confirmation_id: str, actor: str = "user") -> dict[str, Any]:
+        self.assert_local_pc_available("reject_confirmation")
         pending = db.query(PCPendingConfirmation).filter(PCPendingConfirmation.id == confirmation_id).first()
         if pending is None:
             raise JarvisError("Confirmation request not found.", status_code=404, error_code="PC_CONFIRMATION_NOT_FOUND")
@@ -449,6 +488,7 @@ class PCAgentService:
         }
 
     def list_logs(self, db: Session, limit: int = 50) -> list[dict[str, Any]]:
+        self.assert_local_pc_available("list_logs")
         rows = (
             db.query(PCActionLog)
             .order_by(PCActionLog.id.desc())

@@ -93,6 +93,18 @@ class VoiceService:
             default_tts = self._settings.voice_default_tts_engine.strip().lower()
             if default_tts not in SUPPORTED_TTS_ENGINES:
                 default_tts = "kokoro"
+
+            if self._settings.is_cloud_mode:
+                # Cloud deployments must never depend on local Kokoro/faster-whisper model weights
+                if default_stt == "faster_whisper":
+                    if self._settings.groq_api_key.strip():
+                        default_stt = "groq_whisper"
+                    elif self._settings.openai_api_key.strip():
+                        default_stt = "openai_whisper"
+                    else:
+                        default_stt = "browser_speech"
+                if default_tts == "kokoro":
+                    default_tts = "edge_tts"
             default_voice_id = self._settings.voice_default_id.strip() or "bm_george"
             default_profile = self._settings.voice_default_profile.strip().lower()
             if default_profile not in SUPPORTED_VOICE_PROFILES:

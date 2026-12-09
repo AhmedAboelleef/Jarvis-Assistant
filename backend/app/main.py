@@ -38,7 +38,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
     engine = create_db_engine(settings.resolved_database_url)
     session_factory = create_session_factory(engine)
     ws_manager = ConnectionManager()
-    memory_service = MemoryService(settings)
+    memory_service = MemoryService(settings, session_factory=session_factory)
     pc_agent_service = PCAgentService(settings)
     mobile_service = MobileCompanionService(settings)
     whatsapp_service = WhatsAppService(settings, pc_agent_service=pc_agent_service)
@@ -84,24 +84,30 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
         finally:
             db.close()
 
-        scheduler_task = asyncio.create_task(
-            whatsapp_service.run_scheduler_loop(session_factory, poll_seconds=15.0)
-        )
-        await automation_service.start(session_factory)
+        scheduler_task: Optional[asyncio.Task[None]] = None
+        if settings.resolved_background_workers_enabled:
+            scheduler_task = asyncio.create_task(
+                whatsapp_service.run_scheduler_loop(session_factory, poll_seconds=15.0)
+            )
+            await automation_service.start(session_factory)
+        else:
+            logger.info("Background workers disabled in this process (ENABLE_BACKGROUND_WORKERS=false)")
 
         logger.info(
-            "%s backend started on http://%s:%s (env=%s)",
+            "%s backend started on http://%s:%s (env=%s, mode=%s)",
             settings.app_name,
-            settings.backend_host,
-            settings.backend_port,
+            settings.resolved_host,
+            settings.resolved_port,
             settings.app_env,
+            "cloud" if settings.is_cloud_mode else "local",
         )
         try:
             yield
         finally:
             await automation_service.stop()
-            scheduler_task.cancel()
-            await asyncio.gather(scheduler_task, return_exceptions=True)
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                await asyncio.gather(scheduler_task, return_exceptions=True)
             await voice_service.close()
             engine.dispose()
             logger.info("%s backend shut down cleanly", settings.app_name)
@@ -109,7 +115,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
     app = FastAPI(
         title=f"{settings.app_name} API",
         version=settings.app_version,
-        debug=settings.debug,
+        debug=settings.resolved_debug,
         lifespan=lifespan,
     )
 
@@ -129,7 +135,7 @@ def create_app(settings_override: Optional[Settings] = None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins_list,
+        allow_origins=settings.validated_cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
